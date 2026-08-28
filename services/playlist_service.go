@@ -71,20 +71,31 @@ func (s *PlaylistService) Upsert(input PlaylistChannelInput) error {
 		existing.FPS = input.FPS
 		existing.Speed = input.Speed
 		existing.Codec = input.Codec
-		return gdb.Save(&existing).Error
+		if err := gdb.Save(&existing).Error; err != nil {
+			return err
+		}
+	} else {
+		channel := model.PlaylistChannel{
+			Name:   name,
+			URL:    url,
+			Group:  group,
+			Width:  input.Width,
+			Height: input.Height,
+			FPS:    input.FPS,
+			Speed:  input.Speed,
+			Codec:  input.Codec,
+		}
+		if err := gdb.Create(&channel).Error; err != nil {
+			return err
+		}
 	}
 
-	channel := model.PlaylistChannel{
-		Name:   name,
-		URL:    url,
-		Group:  group,
-		Width:  input.Width,
-		Height: input.Height,
-		FPS:    input.FPS,
-		Speed:  input.Speed,
-		Codec:  input.Codec,
+	// AI/检测写入正式分组后，清掉同 URL 的「未知分组」，避免重新分组时 UNIQUE 冲突
+	if group != grouprule.UnknownGroup {
+		_ = gdb.Where("url = ? AND channel_group = ?", url, grouprule.UnknownGroup).
+			Delete(&model.PlaylistChannel{}).Error
 	}
-	return gdb.Create(&channel).Error
+	return nil
 }
 
 func (s *PlaylistService) ListGrouped() ([]PlaylistGroup, error) {
@@ -173,6 +184,24 @@ func (s *PlaylistService) RematchByRule() (RematchResult, error) {
 		if next == row.Group {
 			continue
 		}
+
+		// 目标分组已有同 URL：删除当前行，避免 UNIQUE(url, channel_group) 冲突
+		var conflict int64
+		if err := tx.Model(&model.PlaylistChannel{}).
+			Where("url = ? AND channel_group = ? AND id <> ?", row.URL, next, row.ID).
+			Count(&conflict).Error; err != nil {
+			tx.Rollback()
+			return RematchResult{}, err
+		}
+		if conflict > 0 {
+			if err := tx.Delete(&model.PlaylistChannel{}, row.ID).Error; err != nil {
+				tx.Rollback()
+				return RematchResult{}, err
+			}
+			result.Updated++
+			continue
+		}
+
 		if err := tx.Model(&model.PlaylistChannel{}).Where("id = ?", row.ID).Update("channel_group", next).Error; err != nil {
 			tx.Rollback()
 			return RematchResult{}, err
